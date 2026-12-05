@@ -62,6 +62,24 @@ struct runtime::impl {
     std::unique_ptr<coreml_runtime> coreml;
 #endif
     ggml_backend_t backend = nullptr;
+    embedding_options embedding;
+    bool borrowed_backend = false, embedded = false;
+    ggml_threadpool_t threadpool = nullptr;
+    std::filesystem::path resolve(const std::filesystem::path& directory, std::string_view name) const {
+        return embedding.resolve ? embedding.resolve(name) : directory / name;
+    }
+    bool tracing() const { return !embedded && std::getenv("LAYA_TRACE_DIR"); }
+    void compute(ggml_cgraph* graph) {
+        if (embedding.cancelled && embedding.cancelled()) throw std::runtime_error("Decision cancelled");
+        if (embedded && vulkan) {
+            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i)
+                if (!ggml_backend_supports_op(backend, ggml_graph_node(graph, i)))
+                    throw std::runtime_error("Unsupported Vulkan decision operator; no CPU fallback");
+        }
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("Decision graph computation failed");
+        if (embedding.cancelled && embedding.cancelled()) throw std::runtime_error("Decision cancelled");
+    }
     ggml_context* weight_context = nullptr;
     ggml_backend_buffer_t weight_buffer = nullptr;
     std::map<std::string, tensor*> weights;
@@ -78,7 +96,8 @@ struct runtime::impl {
         main_graph.reset(); action_graph.reset();
         if (weight_buffer) ggml_backend_buffer_free(weight_buffer);
         if (weight_context) ggml_free(weight_context);
-        if (backend) ggml_backend_free(backend);
+        if (backend && !borrowed_backend) ggml_backend_free(backend);
+        if (threadpool) ggml_threadpool_free(threadpool);
     }
 
     void load(const std::filesystem::path& directory, backend_type selected) {
@@ -95,8 +114,8 @@ struct runtime::impl {
             setenv("NVIDIA_TF32_OVERRIDE", "0", 1) != 0)
 #endif
             throw std::runtime_error("Cannot enforce FP32 CUDA arithmetic");
-        config = read_json(directory / "rl_agent_config.json");
-        encoder = read_json(directory / "encoder/config.json");
+        config = read_json(resolve(directory, "rl_agent_config.json"));
+        encoder = read_json(resolve(directory, "encoder/config.json"));
         width=encoder.at("hidden_size"); heads=encoder.at("num_attention_heads");
         layers=encoder.at("num_hidden_layers"); intermediate=encoder.at("intermediate_size");
         vocabulary=encoder.at("vocab_size");
@@ -135,17 +154,30 @@ struct runtime::impl {
         if (cuda) throw std::runtime_error("This build has no CUDA backend");
 #endif
 #ifdef LAYA_VULKAN
-        if (vulkan) backend = ggml_backend_vk_init(0);
+        if (vulkan && !backend) backend = ggml_backend_vk_init(0);
 #else
         if (vulkan) throw std::runtime_error("This build has no Vulkan backend");
 #endif
-        if (selected == backend_type::cpu) backend = ggml_backend_cpu_init();
+        if (selected == backend_type::cpu && !backend) backend = ggml_backend_cpu_init();
+        if (!backend) throw std::runtime_error("Cannot initialize requested backend");
+        if (embedded && selected == backend_type::cpu) {
+            auto params = ggml_threadpool_params_default(embedding.threads);
+            params.poll = 0;
+            threadpool = ggml_threadpool_new(&params);
+            if (!threadpool) throw std::runtime_error("Cannot initialize decision worker pool");
+            ggml_backend_cpu_set_threadpool(backend, threadpool);
+            ggml_backend_cpu_set_n_threads(backend, embedding.threads);
+            ggml_backend_cpu_set_abort_callback(backend, [](void* data) {
+                auto& opts = static_cast<impl*>(data)->embedding;
+                return opts.cancelled && opts.cancelled();
+            }, this);
+        }
         if (!backend) throw std::runtime_error("Cannot initialize requested backend");
         const std::string device=ggml_backend_dev_description(ggml_backend_get_device(backend));
         vulkan_nvidia=vulkan && device.find("NVIDIA")!=std::string::npos;
         vulkan_amd=vulkan && device.find("AMD")!=std::string::npos;
 
-        std::ifstream file(directory / "model.safetensors", std::ios::binary | std::ios::ate);
+        std::ifstream file(resolve(directory, "model.safetensors"), std::ios::binary | std::ios::ate);
         if (!file) throw std::runtime_error("Cannot open model.safetensors");
         auto file_size = uint64_t(file.tellg());
         file.seekg(0);
@@ -341,7 +373,7 @@ struct runtime::impl {
     }
 
     void trace_tensor(graph_state& s, const std::string& name, tensor* value) {
-        if (std::getenv("LAYA_TRACE_DIR")) {
+        if (tracing()) {
             ggml_set_output(value);
             s.traces.emplace_back(name, value);
         }
@@ -377,9 +409,9 @@ struct runtime::impl {
                     packed_qkv->nb[1],packed_qkv->nb[2],packed_qkv->nb[3],i*s.batch*packed_qkv->nb[3]);
         }
         if (low_precision) split[0]=ggml_cast(ctx,split[0],GGML_TYPE_F32);
-        if (std::getenv("LAYA_TRACE_DIR")) split[0]=ggml_cont(ctx,split[0]);
+        if (tracing()) split[0]=ggml_cont(ctx,split[0]);
         trace_tensor(s,prefix+".q",split[0]);
-        if (std::getenv("LAYA_TRACE_DIR")) split[1]=ggml_cont(ctx,split[1]);
+        if (tracing()) split[1]=ggml_cont(ctx,split[1]);
         trace_tensor(s,prefix+".k",split[1]);
         auto mask = head || layer % 3 == 0 ? s.global_mask : s.local_mask;
         tensor* value;
@@ -441,7 +473,7 @@ struct runtime::impl {
             ggml_build_forward_expand(s.graph, s.action_output);
         } else {
             auto trace = [&](const std::string& name, tensor* t) {
-                if (std::getenv("LAYA_TRACE_DIR")) {
+                if (tracing()) {
                     ggml_set_output(t);
                     s.traces.emplace_back(name, t);
                 }
@@ -610,7 +642,7 @@ struct runtime::impl {
 #ifdef LAYA_VULKAN
         if (vulkan_amd && low_precision && low_type == GGML_TYPE_BF16) laya_vk_bf16_status_reset(backend);
 #endif
-        if (ggml_backend_graph_compute(backend, s.graph) != GGML_STATUS_SUCCESS) throw std::runtime_error("Encoder computation failed");
+        compute(s.graph);
         raw_result result;
         result.action_count = n_actions;
         result.logits.resize(input.size * input.options);
@@ -619,7 +651,7 @@ struct runtime::impl {
         ggml_backend_tensor_get(s.pooled, pooled.data(), 0, ggml_nbytes(s.pooled));
         check_amd_bf16_outputs(result.logits);
         check_amd_bf16_outputs(pooled);
-        if (const char* directory = std::getenv("LAYA_TRACE_DIR")) {
+        if (const char* directory = tracing() ? std::getenv("LAYA_TRACE_DIR") : nullptr) {
             std::filesystem::create_directories(directory);
             for (auto& [name, t] : s.traces) {
                 std::vector<float> values(ggml_nelements(t));
@@ -648,7 +680,7 @@ struct runtime::impl {
             out[width+3] = float(std::max(2, input.counts[row]))/255.0f;
         }
         put(action_graph->action_input, features);
-        if (ggml_backend_graph_compute(backend, action_graph->graph) != GGML_STATUS_SUCCESS) throw std::runtime_error("Action computation failed");
+        compute(action_graph->graph);
         result.actions.resize(input.size*n_actions);
         ggml_backend_tensor_get(action_graph->action_output, result.actions.data(), 0, ggml_nbytes(action_graph->action_output));
         check_amd_bf16_outputs(result.actions);
@@ -681,6 +713,19 @@ runtime::runtime(const std::filesystem::path& path, backend_type selected, preci
     if (tensor_core && (low_precision || selected == backend_type::cpu)) throw std::invalid_argument("Compensated matrix operations require a GPU and FP32 mode");
     p->low_precision = low_precision; p->flash = flash; p->tensor_core = tensor_core;
     p->load(path, selected);
+}
+runtime::runtime(const std::filesystem::path& path, const embedding_options& options)
+    : p(std::make_unique<impl>()) {
+    if (!options.resolve || options.threads < 1 || options.threads > 12)
+        throw std::invalid_argument("Embedding needs verified file resolution and 1..12 threads");
+    if (options.vulkan && !options.backend)
+        throw std::invalid_argument("Embedding requires an explicitly borrowed Vulkan backend");
+    p->embedding = options;
+    p->embedded = true;
+    p->backend = static_cast<ggml_backend_t>(options.backend);
+    p->borrowed_backend = options.backend != nullptr;
+    p->low_precision = false; p->flash = false; p->tensor_core = false;
+    p->load(path, options.vulkan ? backend_type::vulkan : backend_type::cpu);
 }
 runtime::~runtime() = default;
 raw_result runtime::forward(const batch& input) { return p->run(input); }

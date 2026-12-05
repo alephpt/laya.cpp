@@ -1,5 +1,6 @@
 #pragma once
 #include <filesystem>
+#include "embedding.hpp"
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -33,6 +34,7 @@ public:
     runtime(const std::filesystem::path& directory, bool cuda = true, bool bf16 = false, bool flash = false, bool tensor_core = false);
     runtime(const std::filesystem::path& directory, backend_type backend, bool bf16 = false, bool flash = false, bool tensor_core = false);
     runtime(const std::filesystem::path& directory, backend_type backend, precision_type precision, bool flash = false, bool tensor_core = false);
+    runtime(const std::filesystem::path& directory, const embedding_options& options);
     ~runtime();
     raw_result forward(const batch& input);
     const json& config() const;
@@ -47,6 +49,7 @@ public:
     agent(const std::filesystem::path& directory, bool cuda = true, bool bf16 = false, bool flash = false, bool tensor_core = false, bool allow_truncation = false);
     agent(const std::filesystem::path& directory, backend_type backend, bool bf16 = false, bool flash = false, bool tensor_core = false, bool allow_truncation = false);
     agent(const std::filesystem::path& directory, backend_type backend, precision_type precision, bool flash = false, bool tensor_core = false, bool allow_truncation = false);
+    agent(const std::filesystem::path& directory, const embedding_options& options);
     json predict(const json& requests, bool raw = false);
     json prepare_json(const json& requests) const;
     std::string backend_name() const;

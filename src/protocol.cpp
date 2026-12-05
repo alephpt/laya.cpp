@@ -36,6 +36,11 @@ agent::agent(const std::filesystem::path& directory, backend_type backend, preci
     : model(directory, backend, precision, flash, tensor_core), tok(directory / "tokenizer/tokenizer.json"), allow_truncation(allow_truncation) {
     std::ifstream f(directory / "tokenizer/tokenizer_config.json"); settings = json::parse(f);
 }
+agent::agent(const std::filesystem::path& directory, const embedding_options& options)
+    : model(directory, options), tok(options.resolve("tokenizer/tokenizer.json")), allow_truncation(false) {
+    std::ifstream file(options.resolve("tokenizer/tokenizer_config.json"));
+    settings = json::parse(file);
+}
 std::string agent::backend_name() const { return model.backend_name(); }
 std::string agent::device_name() const { return model.device_name(); }
 batch agent::prepare(const json& requests, json& metadata) const {
